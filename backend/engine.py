@@ -7,7 +7,6 @@ import random
 import time
 from dataclasses import dataclass, field as dc_field
 from collections import defaultdict
-from datetime import datetime
 from typing import Awaitable, Callable, Optional
 
 import httpx
@@ -16,7 +15,7 @@ from metrics import compute_metrics_snapshot
 from payload_builder import (
     build_card_auth, build_card_notification,
     build_upi_auth, build_upi_notification,
-    gen_rrn, gen_txn_unique_id, gen_transaction_id,
+    gen_rrn, gen_txn_unique_id, gen_transaction_id, gen_txn_time,
     TxnType, NOTIF_MESSAGES,
 )
 from airwallex_payload_builder import (
@@ -148,7 +147,7 @@ async def dry_run(config: dict) -> dict:
 
     rrn           = gen_rrn()
     txn_unique_id = gen_txn_unique_id()
-    txn_time      = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+    txn_time      = gen_txn_time()
     results       = {}
 
     async with httpx.AsyncClient(timeout=15.0) as client:
@@ -183,7 +182,8 @@ async def dry_run(config: dict) -> dict:
             else:
                 notif_uid = gen_txn_unique_id()
                 if txn_type == "upi":
-                    payload = build_upi_notification(payee_vpa, amount, txn_unique_id, notif_uid, txn_time, upi_type, upi_mcc)
+                    payload = build_upi_notification(payee_vpa, amount, txn_unique_id, notif_uid, txn_time, upi_type, upi_mcc,
+                                                      card_number=upi_card_number)
                 else:
                     payload = build_card_notification(card_ref, rrn, amount, txn_unique_id, notif_uid, txn_time, card_mcc)
                 t0 = time.monotonic()
@@ -339,13 +339,14 @@ async def run_load_test(
                 msg_key = "already_cancelled" if child_type in (int(TxnType.REFUND), int(TxnType.UPI_REFUND)) else "success"
                 message = NOTIF_MESSAGES[msg_key]
                 notif_uid = gen_txn_unique_id()
-                txn_time_str = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+                txn_time_str = gen_txn_time()
 
                 if parent.payee_vpa:
                     payload = build_upi_notification(
                         parent.payee_vpa, parent.amount, parent.txn_unique_id,
                         notif_uid, txn_time_str, upi_type, parent.mcc,
                         txn_type=child_type, reason_code=reason_code, message=message,
+                        card_number=upi_card_number,
                     )
                 else:
                     payload = build_card_notification(
@@ -381,7 +382,7 @@ async def run_load_test(
         eff_type  = _pick_txn_type()
         amount    = _gen_amount()
         txn_uid   = gen_txn_unique_id()
-        txn_time  = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+        txn_time  = gen_txn_time()
 
         if eff_type == "upi":
             payee_vpa   = _pick_payee_vpa()
@@ -458,7 +459,8 @@ async def run_load_test(
                 return
             notif_uid = gen_txn_unique_id()
             if eff_type == "upi":
-                payload = build_upi_notification(payee_vpa, amount, txn_uid, notif_uid, txn_time, upi_type, eff_mcc)
+                payload = build_upi_notification(payee_vpa, amount, txn_uid, notif_uid, txn_time, upi_type, eff_mcc,
+                                                  card_number=upi_card_number)
             else:
                 payload = build_card_notification(card_ref, rrn, amount, txn_uid, notif_uid, txn_time, eff_mcc)
 

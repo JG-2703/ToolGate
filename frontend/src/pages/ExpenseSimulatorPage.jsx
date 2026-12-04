@@ -153,6 +153,7 @@ export default function ExpenseSimulatorPage({ showEndpointFields = false }) {
   const [amount, setAmount] = useState(5000);
   const [cardRef, setCardRef] = useState("");
   const [payeeVpa, setPayeeVpa] = useState("");
+  const [upiCardNumber, setUpiCardNumber] = useState("");
   const [mcc, setMcc] = useState("6011");
   const [merchant, setMerchant] = useState(""); // blank = random
   const [authUrl, setAuthUrl] = useState("");
@@ -211,6 +212,7 @@ export default function ExpenseSimulatorPage({ showEndpointFields = false }) {
         merchant_name: merchant,
         card_ref: cardRef,
         payee_vpa: payeeVpa,
+        upi_card_number: upiCardNumber,
         auth_url: authUrl,
         notification_url: notifUrl || null,
       };
@@ -236,6 +238,7 @@ export default function ExpenseSimulatorPage({ showEndpointFields = false }) {
           txnType,
           cardRef,
           payeeVpa,
+          upiCardNumber,
           mcc,
           merchant,
           authUrl,
@@ -268,6 +271,7 @@ export default function ExpenseSimulatorPage({ showEndpointFields = false }) {
         merchant_name: expense.merchant,
         card_ref: expense.cardRef,
         payee_vpa: expense.payeeVpa,
+        upi_card_number: expense.upiCardNumber || "",
         auth_url: expense.authUrl,
         notification_url: expense.notifUrl || null,
         refund_amounts: [amt],
@@ -435,6 +439,13 @@ export default function ExpenseSimulatorPage({ showEndpointFields = false }) {
               onChange={(e) => setMerchant(e.target.value)} spellCheck={false} />
           </Labeled>
         </div>
+
+        {isUpi && (
+          <Labeled label="CARD NUMBER - Wallet ID (blank = default)">
+            <input className="input" value={upiCardNumber} placeholder="6204430026865829"
+              onChange={(e) => setUpiCardNumber(e.target.value)} spellCheck={false} />
+          </Labeled>
+        )}
 
         {scenario === "refund" && (
           <Labeled label="REFUND PARTS (₹, comma-separated - blank = one full refund)">

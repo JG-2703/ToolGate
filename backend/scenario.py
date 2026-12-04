@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from datetime import datetime
 
 import httpx
 
@@ -39,7 +38,7 @@ SETTLE_DELAY_SEC = float(os.environ.get("TOOLGATE_SETTLE_DELAY_SEC", "3.0"))
 from payload_builder import (
     build_card_auth, build_card_notification,
     build_upi_auth, build_upi_notification,
-    gen_rrn, gen_txn_unique_id, gen_approval_code,
+    gen_rrn, gen_txn_unique_id, gen_approval_code, gen_txn_time,
     TxnType,
 )
 
@@ -207,7 +206,7 @@ async def run_scenario(config: dict) -> dict:
                 # Let the async expense-generation job finish before settling.
                 await asyncio.sleep(SETTLE_DELAY_SEC)
                 notif_uid = gen_txn_unique_id()
-                txn_time = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+                txn_time = gen_txn_time()
                 if is_upi:
                     # UPI settle amount is used as-is (rupees) by the backend.
                     payload = build_upi_notification(
@@ -215,6 +214,7 @@ async def run_scenario(config: dict) -> dict:
                         upi_type, mcc,
                         txn_type=int(TxnType.DEBIT), reason_code=0,
                         message="Transaction successful.",
+                        card_number=upi_card_number,
                     )
                     # UPI settle requires approvalCode (else auto-reverses).
                     payload["transactionDetail"]["approvalCode"] = approval_code
@@ -246,13 +246,14 @@ async def run_scenario(config: dict) -> dict:
                     if i > 1 or scenario == "refund":
                         await asyncio.sleep(SETTLE_DELAY_SEC)
                     notif_uid = gen_txn_unique_id()          # fresh per refund part
-                    txn_time = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+                    txn_time = gen_txn_time()
                     if is_upi:
                         payload = build_upi_notification(
                             payee_vpa, part, txn_unique_id, notif_uid, txn_time,
                             upi_type, mcc,
                             txn_type=refund_type, reason_code=0,
                             message="Transaction is already cancelled.",
+                            card_number=upi_card_number,
                         )
                     else:
                         # Card notification amount is in PAISE (see settle note).
