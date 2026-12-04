@@ -285,7 +285,8 @@ implementation of everything above.
 |---|---|---|
 | `create` | auth | Leaves expense unsettled. |
 | `settle` | auth → **wait** → settle | |
-| `refund` | auth → **wait** → settle → **wait** → refund | |
+| `refund` | auth → **wait** → settle → **wait** → refund ×N | `refund_amounts: [..]` fires N partial refunds; blank = one full refund. |
+| `refund_later` | refund ×N only | Refunds an **existing** settled expense — see "Partial & later refunds" below. |
 | `decline` | auth (expected to be rejected) | `ok` = auth returned non-2xx. |
 
 ### The important mechanics (learned the hard way)
@@ -321,6 +322,28 @@ implementation of everything above.
 8. **Callback URLs by role.** In client mode the URLs come from server config
    (`TOOLGATE_PINELABS_AUTH_URL` / `TOOLGATE_PINELABS_NOTIF_URL`) and the client
    never sees or overrides them; admins may override to an allow-listed host.
+
+### Partial & later refunds
+
+A real refund can arrive long after settlement, and in several pieces (each one a
+separate PineLabs `refund(17)` / `upi_refund(23)` notification → its own negative
+`Expense`, §7).
+
+- **In parts, same run** — `scenario: "refund"` with `refund_amounts: [1000, 1500, 2500]`.
+  One notification per part, spaced `SETTLE_DELAY_SEC` apart, each with a **fresh
+  `notificationUniqueId`** and the **same link key** as the original auth.
+- **Later, on an existing expense** — `scenario: "refund_later"` with the expense's
+  link key (`link_rrn` for card, `link_txn_unique_id` for UPI), `card_ref` /
+  `payee_vpa`, `amount` = the **original** expense amount, and `refund_amounts`.
+  Only refund notifications are sent (no auth/settle). Call it again for each
+  further part; pass `already_refunded` so the over-refund warning is accurate.
+- Card refund amounts go out in paise (same ×100 rule as settle); UPI as-is.
+- **Over-refund is warned, not blocked.** If `already_refunded + sent > amount` the
+  response carries `warnings[]` but the callbacks still fire, so you can test how
+  Volopay handles an over-refund. The backend validates the real balance.
+- Every response returns `link: { rrn, txn_unique_id }`, `original_amount` and
+  `refunded` (sum of parts accepted). The UI uses these to offer a "Refund this
+  expense later" panel (state kept in browser localStorage).
 
 ### Result shape
 Each run returns `{ ok, scenario, txn_type, link_key, steps[] }`, where each step

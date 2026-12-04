@@ -8,8 +8,14 @@ Scenarios (client-facing):
   create   — auth only                     → expense created, unsettled
   settle   — auth → notification(debit 2)  → expense settled
   decline  — auth only, expect non-2xx     → engineered at auth (amount/card cfg)
-  refund   — auth → settle → refund notif  → new negative expense
-             (card refund = txnType 17, UPI refund = txnType 23)
+  refund   — auth → settle → refund notif(s) → new negative expense per refund
+             (card refund = txnType 17, UPI refund = txnType 23).
+             `refund_amounts` fires the refund in several PARTS (partial refunds);
+             blank = one full refund.
+  refund_later — refund notif(s) only, against an EXISTING settled expense
+             identified by its link key (card rrn / UPI transactionUniqueId).
+             Call it as many times as you like — each call is a new partial
+             refund (fresh notificationUniqueId each part).
 """
 from __future__ import annotations
 
@@ -37,15 +43,20 @@ from payload_builder import (
     TxnType,
 )
 
-SCENARIOS = ("create", "settle", "decline", "refund")
+SCENARIOS = ("create", "settle", "decline", "refund", "refund_later")
 
-# Step sequence per scenario. "notification" carries the transactionType.
+# Fixed step sequence per scenario. Refund steps are expanded per part at run time
+# (one refund notification per entry in `refund_amounts`).
 _STEPS = {
-    "create":  ["auth"],
-    "settle":  ["auth", "settle"],
-    "decline": ["auth"],
-    "refund":  ["auth", "settle", "refund"],
+    "create":       ["auth"],
+    "settle":       ["auth", "settle"],
+    "decline":      ["auth"],
+    "refund":       ["auth", "settle", "refund"],
+    "refund_later": ["refund"],
 }
+
+# Tolerance when comparing summed rupee amounts.
+_EPS = 0.005
 
 # Friendly, expense-language labels for the UI (no auth/notification jargon).
 # NOTE: a 2xx on settle/refund means the notification was ACCEPTED and queued —
@@ -108,6 +119,15 @@ async def _fire(client: httpx.AsyncClient, url: str, payload: dict, headers: dic
         }
 
 
+def _refund_parts(config: dict, scenario: str, amount: float) -> list[float]:
+    """Refund amounts (rupees) to fire, in order. Blank → one full refund."""
+    raw = config.get("refund_amounts") or []
+    parts = [round(float(a), 2) for a in raw]
+    if not parts and scenario == "refund":
+        parts = [round(amount, 2)]
+    return parts
+
+
 async def run_scenario(config: dict) -> dict:
     """Run a single expense scenario end-to-end, returning ordered step results."""
     scenario = config.get("scenario", "settle")
@@ -118,31 +138,51 @@ async def run_scenario(config: dict) -> dict:
     notif_url = config.get("notification_url") or DEFAULT_NOTIF_URL
     headers   = config.get("auth_headers", {})
     txn_type  = config.get("txn_type", "card")       # card | upi
-    amount    = float(config.get("amount", 5000))
+    amount    = float(config.get("amount", 5000))    # original expense amount
     mcc       = str(config.get("mcc", "6011"))
     merchant  = config.get("merchant_name", "") or None
     card_ref  = str(config.get("card_ref", "") or "")
     payee_vpa = str(config.get("payee_vpa", "") or "test@upi")
     upi_type  = config.get("upi_txn_type", "P2P")
     upi_card_number = config.get("upi_card_number", "") or "6204430026865829"
-
-    if not auth_url:
-        return {"ok": False, "error": "No auth callback URL configured. Set TOOLGATE_PINELABS_AUTH_URL or supply auth_url.", "steps": []}
+    already_refunded = float(config.get("already_refunded", 0) or 0)
 
     is_upi = txn_type == "upi"
     steps = _STEPS[scenario]
 
+    refund_parts = _refund_parts(config, scenario, amount)
+    if "refund" in steps:
+        if not refund_parts:
+            return {"ok": False, "error": "refund_later needs at least one refund amount.", "steps": []}
+        if any(a <= 0 for a in refund_parts):
+            return {"ok": False, "error": "Every refund amount must be greater than 0.", "steps": []}
+
+    if "auth" in steps and not auth_url:
+        return {"ok": False, "error": "No auth callback URL configured. Set TOOLGATE_PINELABS_AUTH_URL or supply auth_url.", "steps": []}
+    if notif_url == "" and scenario in ("settle", "refund", "refund_later"):
+        return {"ok": False, "error": "notification_url required for settle/refund", "steps": []}
+
     # Shared identifiers — link key must be identical across auth + notification.
     # Card link key = rrn; UPI link key = transactionUniqueId.
-    rrn = gen_rrn()
-    txn_unique_id = gen_txn_unique_id()
+    if scenario == "refund_later":
+        # Refund against an expense created earlier: the caller supplies its link key.
+        rrn = str(config.get("link_rrn", "") or "")
+        link_uid = config.get("link_txn_unique_id")
+        if is_upi:
+            if not link_uid:
+                return {"ok": False, "error": "refund_later (UPI) needs the expense's transactionUniqueId.", "steps": []}
+        elif not rrn:
+            return {"ok": False, "error": "refund_later (card) needs the expense's rrn.", "steps": []}
+        # Card links by rrn; the top-level transactionUniqueId just needs to be present.
+        txn_unique_id = int(link_uid) if link_uid else gen_txn_unique_id()
+    else:
+        rrn = gen_rrn()
+        txn_unique_id = gen_txn_unique_id()
     # UPI debit MUST carry approvalCode on settle or the expense reverses.
     approval_code = gen_approval_code()
 
-    if notif_url == "" and scenario in ("settle", "refund"):
-        return {"ok": False, "error": "notification_url required for settle/refund", "steps": []}
-
     results: list[dict] = []
+    refunded_sent = 0.0
     async with httpx.AsyncClient() as client:
         for step in steps:
             if step == "auth":
@@ -196,32 +236,52 @@ async def run_scenario(config: dict) -> dict:
                     break
 
             elif step == "refund":
-                # Space out from the prior settle so its processing completes.
-                await asyncio.sleep(SETTLE_DELAY_SEC)
-                notif_uid = gen_txn_unique_id()
-                txn_time = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
                 # Refund type follows card-vs-UPI: 17 for card, 23 for UPI.
                 refund_type = int(TxnType.UPI_REFUND) if is_upi else int(TxnType.REFUND)
-                if is_upi:
-                    payload = build_upi_notification(
-                        payee_vpa, amount, txn_unique_id, notif_uid, txn_time,
-                        upi_type, mcc,
-                        txn_type=refund_type, reason_code=0,
-                        message="Transaction is already cancelled.",
-                    )
+                n = len(refund_parts)
+                failed = False
+                for i, part in enumerate(refund_parts, start=1):
+                    # Space out from the prior settle / previous refund so its async
+                    # processing completes. refund_later's first part goes out at once.
+                    if i > 1 or scenario == "refund":
+                        await asyncio.sleep(SETTLE_DELAY_SEC)
+                    notif_uid = gen_txn_unique_id()          # fresh per refund part
+                    txn_time = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+                    if is_upi:
+                        payload = build_upi_notification(
+                            payee_vpa, part, txn_unique_id, notif_uid, txn_time,
+                            upi_type, mcc,
+                            txn_type=refund_type, reason_code=0,
+                            message="Transaction is already cancelled.",
+                        )
+                    else:
+                        # Card notification amount is in PAISE (see settle note).
+                        payload = build_card_notification(
+                            card_ref, rrn, round(part * 100), txn_unique_id, notif_uid, txn_time, mcc,
+                            txn_type=refund_type, reason_code=0,
+                            message="Transaction is already cancelled.",
+                        )
                     if merchant:
                         payload["merchantDetail"]["merchantName"] = merchant
-                else:
-                    # Card notification amount is in PAISE (see settle note).
-                    payload = build_card_notification(
-                        card_ref, rrn, round(amount * 100), txn_unique_id, notif_uid, txn_time, mcc,
-                        txn_type=refund_type, reason_code=0,
-                        message="Transaction is already cancelled.",
-                    )
-                    if merchant:
-                        payload["merchantDetail"]["merchantName"] = merchant
-                res = await _fire(client, notif_url, payload, headers, "refund", STEP_LABELS["refund"])
-                results.append(res)
+                    label = (STEP_LABELS["refund"] if n == 1 else
+                             f"Refund {i}/{n} (\u20b9{part:g}) requested - confirm status in Volopay")
+                    res = await _fire(client, notif_url, payload, headers, "refund", label)
+                    res["refund_amount"] = part
+                    results.append(res)
+                    if res["ok"]:
+                        refunded_sent += part
+                    else:
+                        failed = True
+                        break
+                if failed:
+                    break
+
+    warnings: list[str] = []
+    if "refund" in steps and amount > 0 and already_refunded + refunded_sent > amount + _EPS:
+        warnings.append(
+            f"Total refunded ({already_refunded + refunded_sent:g}) exceeds the original "
+            f"amount ({amount:g}). Sent anyway - Volopay should reject or flag the over-refund."
+        )
 
     # For decline, "ok" means the auth was actually rejected (non-2xx) as intended.
     if scenario == "decline":
@@ -233,7 +293,7 @@ async def run_scenario(config: dict) -> dict:
     else:
         overall_ok = all(r["ok"] for r in results) and bool(results)
         note = None
-        if scenario in ("settle", "refund"):
+        if scenario in ("settle", "refund", "refund_later"):
             note = ("Callbacks were accepted (HTTP 2xx). The actual settlement runs "
                     "in a background worker inside Volopay — verify the expense's "
                     "final settlement_status in Volopay to confirm it settled.")
@@ -244,6 +304,11 @@ async def run_scenario(config: dict) -> dict:
         "txn_type": txn_type,
         "link_key": {"type": "rrn" if not is_upi else "transactionUniqueId",
                      "value": rrn if not is_upi else txn_unique_id},
+        # Everything needed to refund this expense later (refund_later scenario).
+        "link": {"rrn": rrn if not is_upi else "", "txn_unique_id": txn_unique_id},
+        "original_amount": amount,
+        "refunded": round(refunded_sent, 2),
         "steps": results,
         "note": note,
+        "warnings": warnings,
     }

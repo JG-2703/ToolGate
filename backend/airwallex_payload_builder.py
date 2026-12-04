@@ -149,6 +149,13 @@ def pick_random_entry_mode() -> str:
     return random.choice(POINT_OF_SALE_MODES).value
 
 
+def _as_id_list(matched_auth_id: "str | list[str] | tuple[str, ...]") -> list[str]:
+    """Normalize a single auth id or a list of them to a clean list (order kept)."""
+    if isinstance(matched_auth_id, (list, tuple)):
+        return [str(i) for i in matched_auth_id if i]
+    return [str(matched_auth_id)] if matched_auth_id else []
+
+
 # ── MERCHANT BUILDERS ──────────────────────────────────────────────────────
 
 def build_merchant(
@@ -182,11 +189,16 @@ def build_authorization(
     merchant: dict | None = None,
     auth_code: str | None = None,
     entry_mode: str | None = None,
+    lifecycle_id: str | None = None,
 ) -> dict:
     """
     Build Stage 1: Authorization payload.
     
     This is the initial authorization request before we know if it will pass/fail.
+
+    Pass an existing ``lifecycle_id`` to build an additional (incremental / split)
+    authorization on the same card-transaction lifecycle. Every call still gets
+    its own fresh ``transaction_id``.
     """
     if merchant is None:
         merchant = build_merchant()
@@ -197,7 +209,7 @@ def build_authorization(
     if entry_mode is None:
         entry_mode = pick_random_entry_mode()
     
-    lifecycle_id = gen_lifecycle_id()
+    lifecycle_id = lifecycle_id or gen_lifecycle_id()
     transaction_id = gen_transaction_id()
     
     return {
@@ -409,7 +421,7 @@ def build_decline_notification(
 def build_clearing_notification(
     amount: float,
     lifecycle_id: str,
-    matched_auth_id: str,
+    matched_auth_id: "str | list[str]",
     card_id: str,
     account_id: str = "acct_FeP32PtROAW5G1qWXYAmQA",
     currency: str = "USD",
@@ -420,6 +432,10 @@ def build_clearing_notification(
     
     This indicates the transaction has been cleared/settled on the network.
     Only sent if the authorization was successful.
+
+    ``matched_auth_id`` may be a list: when a purchase was authorized in several
+    parts, the network sends ONE clearing whose ``amount`` is the sum of those
+    auths and whose ``matched_authorizations`` lists every auth transaction_id.
     """
     if merchant is None:
         merchant = build_merchant()
@@ -439,7 +455,7 @@ def build_clearing_notification(
             "failure_reason": None,
             "lifecycle_id": lifecycle_id,
             "masked_card_number": gen_masked_card_number(),
-            "matched_authorizations": [matched_auth_id],  # Links back to auth
+            "matched_authorizations": _as_id_list(matched_auth_id),  # Links back to ALL auths it settles
             "merchant": {
                 "category_code": merchant.get("category_code", "5231"),
                 "city": merchant.get("city", "Franklin"),
@@ -475,7 +491,7 @@ def build_clearing_notification(
 def build_refund_notification(
     amount: float,
     lifecycle_id: str,
-    matched_auth_id: str,
+    matched_auth_id: "str | list[str]",
     card_id: str,
     account_id: str = "acct_FeP32PtROAW5G1qWXYAmQA",
     currency: str = "USD",
@@ -504,7 +520,7 @@ def build_refund_notification(
             "failure_reason": None,
             "lifecycle_id": lifecycle_id,
             "masked_card_number": gen_masked_card_number(),
-            "matched_authorizations": [matched_auth_id],
+            "matched_authorizations": _as_id_list(matched_auth_id),
             "merchant": {
                 "category_code": merchant.get("category_code", "5231"),
                 "city": merchant.get("city", "Franklin"),
@@ -540,7 +556,7 @@ def build_refund_notification(
 def build_reversal_notification(
     amount: float,
     lifecycle_id: str,
-    matched_auth_id: str,
+    matched_auth_id: "str | list[str]",
     card_id: str,
     account_id: str = "acct_FeP32PtROAW5G1qWXYAmQA",
     currency: str = "USD",
@@ -569,7 +585,7 @@ def build_reversal_notification(
             "failure_reason": None,
             "lifecycle_id": lifecycle_id,
             "masked_card_number": gen_masked_card_number(),
-            "matched_authorizations": [matched_auth_id],
+            "matched_authorizations": _as_id_list(matched_auth_id),
             "merchant": {
                 "category_code": merchant.get("category_code", "5231"),
                 "city": merchant.get("city", "Franklin"),
