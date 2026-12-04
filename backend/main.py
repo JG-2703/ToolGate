@@ -131,7 +131,7 @@ async def api_delete_user(user_id: int, user: dict = Depends(require_admin)):
 # ── PineLabs expense scenario (create / settle / decline / refund) ─────────────
 
 class ScenarioRequest(BaseModel):
-    scenario: str                      # create | settle | decline | refund
+    scenario: str                      # create | settle | decline | refund | refund_later
     auth_url: Optional[str] = None     # omitted in client mode → server env default
     notification_url: Optional[str] = None
     auth_headers: dict = {}
@@ -143,12 +143,27 @@ class ScenarioRequest(BaseModel):
     payee_vpa: str = Field("", max_length=128)
     upi_txn_type: str = "P2P"
     upi_card_number: str = Field("", max_length=32)
+    # Partial refunds: one refund notification per entry (rupees). Blank on `refund`
+    # = a single full refund; required on `refund_later`.
+    refund_amounts: list[float] = Field(default_factory=list, max_length=20)
+    # refund_later: link key of the existing expense (card rrn / UPI transactionUniqueId)
+    link_rrn: str = Field("", max_length=64)
+    link_txn_unique_id: Optional[int] = Field(None, ge=1, le=9_223_372_036_854_775_807)
+    # Sum already refunded earlier — only used to warn on over-refund.
+    already_refunded: float = Field(0, ge=0, le=100_000_000)
 
     @field_validator("scenario")
     @classmethod
     def _valid_scenario(cls, v):
-        if v not in ("create", "settle", "decline", "refund"):
-            raise ValueError("scenario must be create|settle|decline|refund")
+        if v not in ("create", "settle", "decline", "refund", "refund_later"):
+            raise ValueError("scenario must be create|settle|decline|refund|refund_later")
+        return v
+
+    @field_validator("refund_amounts")
+    @classmethod
+    def _valid_refund_amounts(cls, v):
+        if any(a <= 0 or a > 100_000_000 for a in v):
+            raise ValueError("each refund amount must be > 0")
         return v
 
     @field_validator("txn_type")
@@ -225,6 +240,9 @@ class AirwallexSingleRequest(BaseModel):
     # Required for steps 2+
     lifecycle_id: str = ""
     transaction_id: str = ""
+    # Multi-part auth: ALL auth transaction_ids a clearing/refund should match.
+    # When empty, falls back to [transaction_id].
+    transaction_ids: list[str] = []
     auth_code: str = ""
     decline_reason: str = ""
     # Merchant overrides (optional — defaults used if blank)
@@ -290,6 +308,8 @@ async def api_airwallex_single_step(req: AirwallexSingleRequest, user: dict = De
         }.items() if v})
     )
 
+    matched_ids = [i for i in req.transaction_ids if i] or ([req.transaction_id] if req.transaction_id else [])
+
     if req.step == "authorization":
         payload = build_authorization(
             amount=req.amount,
@@ -297,6 +317,8 @@ async def api_airwallex_single_step(req: AirwallexSingleRequest, user: dict = De
             account_id=req.account_id,
             currency=req.currency,
             merchant=merchant,
+            # blank → new lifecycle; set → additional auth on the same lifecycle
+            lifecycle_id=req.lifecycle_id or None,
         )
         meta = {
             "lifecycle_id": payload["lifecycle_id"],
@@ -337,12 +359,12 @@ async def api_airwallex_single_step(req: AirwallexSingleRequest, user: dict = De
         meta = {}
         send_payload = payload
     elif req.step == "clearing":
-        if not req.lifecycle_id or not req.transaction_id:
+        if not req.lifecycle_id or not matched_ids:
             raise HTTPException(400, "lifecycle_id and transaction_id required for clearing step")
         payload = build_clearing_notification(
             amount=req.amount,
             lifecycle_id=req.lifecycle_id,
-            matched_auth_id=req.transaction_id,
+            matched_auth_id=matched_ids,
             card_id=req.card_id,
             account_id=req.account_id,
             currency=req.currency,
@@ -351,12 +373,12 @@ async def api_airwallex_single_step(req: AirwallexSingleRequest, user: dict = De
         meta = {}
         send_payload = payload
     elif req.step == "refund":
-        if not req.lifecycle_id or not req.transaction_id:
+        if not req.lifecycle_id or not matched_ids:
             raise HTTPException(400, "lifecycle_id and transaction_id required for refund step")
         payload = build_refund_notification(
             amount=req.amount,
             lifecycle_id=req.lifecycle_id,
-            matched_auth_id=req.transaction_id,
+            matched_auth_id=matched_ids,
             card_id=req.card_id,
             account_id=req.account_id,
             currency=req.currency,
@@ -365,12 +387,12 @@ async def api_airwallex_single_step(req: AirwallexSingleRequest, user: dict = De
         meta = {}
         send_payload = payload
     elif req.step == "reversal":
-        if not req.lifecycle_id or not req.transaction_id:
+        if not req.lifecycle_id or not matched_ids:
             raise HTTPException(400, "lifecycle_id and transaction_id required for reversal step")
         payload = build_reversal_notification(
             amount=req.amount,
             lifecycle_id=req.lifecycle_id,
-            matched_auth_id=req.transaction_id,
+            matched_auth_id=matched_ids,
             card_id=req.card_id,
             account_id=req.account_id,
             currency=req.currency,
@@ -429,6 +451,8 @@ class AirwallexSendClearingRequest(BaseModel):
     # transaction_id from the original authorization — used as matched_authorizations
     # fallback for find_expense when lifecycle_id lookup fails
     transaction_id: str = ""
+    # Multi-part auth: every auth this single clearing settles (amount = their sum)
+    transaction_ids: list[str] = []
 
 @app.post("/api/airwallex/send-clearing")
 async def api_airwallex_send_clearing(req: AirwallexSendClearingRequest, user: dict = Depends(require_admin)):
@@ -443,7 +467,7 @@ async def api_airwallex_send_clearing(req: AirwallexSendClearingRequest, user: d
     payload = build_clearing_notification(
         amount=req.amount,
         lifecycle_id=req.lifecycle_id,
-        matched_auth_id=req.transaction_id or req.lifecycle_id,
+        matched_auth_id=[i for i in req.transaction_ids if i] or req.transaction_id or req.lifecycle_id,
         card_id=req.card_id,
         account_id=req.account_id,
         currency=req.currency,

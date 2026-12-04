@@ -439,49 +439,116 @@ function merchantToRequestFields(m) {
 }
 
 // ── Lifecycle flow panel ────────────────────────────────────────────────────────
+//
+// One purchase can be authorized in several PARTS (e.g. 3 incremental auths) and is
+// then settled by ONE clearing whose amount is the sum of those auths and whose
+// matched_authorizations lists every auth transaction_id. After clearing, refunds
+// can follow at any time, in any number of partial pieces.
+//
+// The whole session is kept in localStorage so a refund can be sent later, even
+// after a reload or after switching tabs (the panel unmounts on tab change).
+
+const LIFECYCLE_KEY = "toolgate.airwallex.lifecycleSession";
+
+function loadSession() {
+  try {
+    return JSON.parse(localStorage.getItem(LIFECYCLE_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(data) {
+  try {
+    if (data) localStorage.setItem(LIFECYCLE_KEY, JSON.stringify(data));
+    else localStorage.removeItem(LIFECYCLE_KEY);
+  } catch {
+    /* storage unavailable - the session just won't survive a reload */
+  }
+}
+
+const fmt = (n) => Number(Number(n).toFixed(2)).toString();
+const sumOf = (xs) => xs.reduce((a, b) => a + b, 0);
 
 function LifecyclePanel({ url, headers }) {
-  const [cardId, setCardId] = useState("");
-  const [accountId, setAccountId] = useState("");
-  const [amount, setAmount] = useState(100);
-  const [currency, setCurrency] = useState("USD");
-  const [merchant, setMerchant] = useState(EMPTY_MERCHANT);
-  const [declineReason, setDeclineReason] = useState("LOW_ACCOUNT_BALANCE");
+  const [saved] = useState(loadSession);
+
+  const [cardId, setCardId] = useState(saved?.cardId ?? "");
+  const [accountId, setAccountId] = useState(saved?.accountId ?? "");
+  const [amount, setAmount] = useState(saved?.amount ?? 100);
+  const [currency, setCurrency] = useState(saved?.currency ?? "USD");
+  const [merchant, setMerchant] = useState(saved?.merchant ?? EMPTY_MERCHANT);
+  const [declineReason, setDeclineReason] = useState(
+    saved?.declineReason ?? "LOW_ACCOUNT_BALANCE"
+  );
   // AUTO = send Stage 2 automatically after Stage 1; MANUAL = user picks when/what to send
-  const [stage2Mode, setStage2Mode] = useState("auto"); // "auto" | "manual"
+  const [stage2Mode, setStage2Mode] = useState(saved?.stage2Mode ?? "auto"); // "auto" | "manual"
   // For auto mode, pre-select what Stage 2 will send
-  const [autoOutcome, setAutoOutcome] = useState("success"); // "success" | "declined"
+  const [autoOutcome, setAutoOutcome] = useState(saved?.autoOutcome ?? "success"); // "success" | "declined"
+  // Additional auths: reuse the first auth's lifecycle_id (incremental auth) or start their own.
+  const [shareLifecycle, setShareLifecycle] = useState(saved?.shareLifecycle ?? true);
 
-  const [authResult, setAuthResult] = useState(null);
-  const [authLoading, setAuthLoading] = useState(false);
-  const [lifecycle, setLifecycle] = useState(null);
+  // Each auth: { key, amount, lifecycle_id, transaction_id, auth_code,
+  //              authResult, resultStep, resultData }
+  const [auths, setAuths] = useState(saved?.auths ?? []);
+  const [extraAmount, setExtraAmount] = useState("");
+  // AUTO mode only: what Stage 2 to send for the NEXT auth (auto = infer from Stage 1)
+  const [nextOutcome, setNextOutcome] = useState("auto"); // "auto" | "success" | "declined"
+  const nextKey = useRef((saved?.auths?.length ?? 0) + 1);
 
-  const [resultLoading, setResultLoading] = useState(false);
-  const [resultStep, setResultStep] = useState(null);
-  const [authResultData, setAuthResultData] = useState(null);
-
+  const [clearingAmount, setClearingAmount] = useState("");
   const [clearingLoading, setClearingLoading] = useState(false);
-  const [clearingResult, setClearingResult] = useState(null);
+  const [clearingResult, setClearingResult] = useState(saved?.clearingResult ?? null);
+  // Amount actually sent in the clearing (the base for refunds).
+  const [clearedAmount, setClearedAmount] = useState(saved?.clearedAmount ?? 0);
 
   const [refundAmount, setRefundAmount] = useState("");
   const [refundLoading, setRefundLoading] = useState(false);
-  const [refundResult, setRefundResult] = useState(null);
+  // { amount, result }
+  const [refunds, setRefunds] = useState(saved?.refunds ?? []);
 
   const [reversalLoading, setReversalLoading] = useState(false);
-  const [reversalResult, setReversalResult] = useState(null);
+  const [reversalResult, setReversalResult] = useState(saved?.reversalResult ?? null);
+
+  const [authLoading, setAuthLoading] = useState(false);
+  const [resultLoading, setResultLoading] = useState(false);
+
+  // Persist everything except transient input/loading state. url/headers are props
+  // and are deliberately never stored (headers can carry credentials).
+  useEffect(() => {
+    if (!auths.length) {
+      saveSession(null);
+      return;
+    }
+    saveSession({
+      cardId, accountId, amount, currency, merchant, declineReason, stage2Mode,
+      autoOutcome, shareLifecycle, auths, clearingResult, clearedAmount, refunds,
+      reversalResult,
+    });
+  }, [
+    cardId, accountId, amount, currency, merchant, declineReason, stage2Mode,
+    autoOutcome, shareLifecycle, auths, clearingResult, clearedAmount, refunds,
+    reversalResult,
+  ]);
 
   const reset = () => {
-    setAuthResult(null);
-    setLifecycle(null);
-    setAuthResultData(null);
+    setAuths([]);
+    setExtraAmount("");
     setClearingResult(null);
-    setResultStep(null);
-    setRefundResult(null);
+    setClearingAmount("");
+    setClearedAmount(0);
+    setRefunds([]);
     setRefundAmount("");
     setReversalResult(null);
+    nextKey.current = 1;
+    saveSession(null);
   };
 
-  const sendStep = async (step, lc) => {
+  const patchAuth = (key, patch) =>
+    setAuths((prev) => prev.map((a) => (a.key === key ? { ...a, ...patch } : a)));
+
+  // Generic single-step sender. `over` overrides the request fields per call.
+  const sendStep = async (step, over = {}) => {
     const body = {
       url,
       headers,
@@ -490,11 +557,13 @@ function LifecyclePanel({ url, headers }) {
       account_id: accountId,
       amount,
       currency,
-      lifecycle_id: lc?.lifecycle_id ?? "",
-      transaction_id: lc?.transaction_id ?? "",
-      auth_code: lc?.auth_code ?? "",
+      lifecycle_id: "",
+      transaction_id: "",
+      transaction_ids: [],
+      auth_code: "",
       decline_reason: declineReason,
       ...merchantToRequestFields(merchant),
+      ...over,
     };
     const r = await fetch("/api/airwallex/single-step", {
       method: "POST",
@@ -520,81 +589,111 @@ function LifecyclePanel({ url, headers }) {
     return null; // ambiguous
   };
 
-  const handleAuth = async () => {
-    if (!url || !cardId) return;
-    setAuthLoading(true);
-    reset();
+  // Stage 2 for one auth (success | declined).
+  const sendAuthResult = async (a, step) => {
+    patchAuth(a.key, { resultStep: step, resultData: null });
+    setResultLoading(true);
     try {
-      const data = await sendStep("authorization", null);
-      setAuthResult(data);
+      const data = await sendStep(step, {
+        amount: a.amount,
+        lifecycle_id: a.lifecycle_id,
+        transaction_id: a.transaction_id,
+        auth_code: a.auth_code,
+      });
+      patchAuth(a.key, { resultStep: step, resultData: data });
+    } finally {
+      setResultLoading(false);
+    }
+  };
+
+  // Stage 1 for a new auth of `amt`; in AUTO mode also fires its Stage 2.
+  const sendAuth = async (amt) => {
+    if (!url || !cardId || !(amt > 0)) return;
+    setAuthLoading(true);
+    try {
+      const first = auths.find((a) => a.lifecycle_id);
+      const data = await sendStep("authorization", {
+        amount: amt,
+        // blank → brand-new lifecycle; set → additional auth on the first one's lifecycle
+        lifecycle_id: first && shareLifecycle ? first.lifecycle_id : "",
+      });
       const lc = data.meta?.lifecycle_id ? data.meta : null;
-      if (lc) {
-        setLifecycle(lc);
-        if (stage2Mode === "auto") {
-          // Derive outcome from Stage 1 response; fall back to autoOutcome if ambiguous
-          const inferred = inferOutcome(data.response);
-          const step2 =
-            inferred ?? (autoOutcome === "success" ? "success" : "declined");
-          setResultStep(step2);
-          setResultLoading(true);
-          try {
-            const data2 = await sendStep(step2, lc);
-            setAuthResultData(data2);
-          } finally {
-            setResultLoading(false);
-          }
-        }
+      if (!lc) {
+        // Nothing usable came back (send failed) - show it as a lone failed auth row.
+        const key = nextKey.current++;
+        setAuths((prev) => [...prev, { key, amount: amt, authResult: data, failed: true }]);
+        return;
+      }
+      const entry = {
+        key: nextKey.current++,
+        amount: amt,
+        lifecycle_id: lc.lifecycle_id,
+        transaction_id: lc.transaction_id,
+        auth_code: lc.auth_code,
+        authResult: data,
+        resultStep: null,
+        resultData: null,
+      };
+      setAuths((prev) => [...prev, entry]);
+      if (stage2Mode === "auto") {
+        // Derive outcome from Stage 1 response; fall back to autoOutcome if ambiguous
+        const inferred = inferOutcome(data.response);
+        const step2 =
+          nextOutcome !== "auto"
+            ? nextOutcome // explicit pick for this auth wins over inference
+            : inferred ?? (autoOutcome === "success" ? "success" : "declined");
+        await sendAuthResult(entry, step2);
       }
     } finally {
       setAuthLoading(false);
     }
   };
 
-  const handleAuthResult = async (step) => {
-    setResultLoading(true);
-    setResultStep(step);
-    setAuthResultData(null);
-    try {
-      const data = await sendStep(step, lifecycle);
-      setAuthResultData(data);
-    } finally {
-      setResultLoading(false);
-    }
-  };
+  // ── derived ────────────────────────────────────────────────────────────────
+  const good = auths.filter((a) => a.resultStep === "success" && a.resultData?.ok);
+  const pending = auths.some((a) => !a.failed && !a.resultData);
+  const authTotal = sumOf(good.map((a) => a.amount));
+  const clearLifecycle = good[0]?.lifecycle_id ?? "";
+  const matchedIds = good.map((a) => a.transaction_id);
+  const hasAuth = auths.length > 0;
+  const hasClearing = !!clearingResult?.ok;
+  const refundedTotal = sumOf(refunds.filter((r) => r.result?.ok).map((r) => r.amount));
+  const remaining = Math.max(0, clearedAmount - refundedTotal);
+  const busy = authLoading || resultLoading || clearingLoading || refundLoading || reversalLoading;
 
   const handleClearing = async () => {
+    const amt = clearingAmount !== "" ? Number(clearingAmount) : authTotal;
+    if (!(amt > 0) || !good.length) return;
     setClearingLoading(true);
     setClearingResult(null);
     try {
-      const data = await sendStep("clearing", lifecycle);
+      const data = await sendStep("clearing", {
+        amount: amt,
+        lifecycle_id: clearLifecycle,
+        transaction_id: matchedIds[0],
+        transaction_ids: matchedIds,
+      });
       setClearingResult(data);
+      if (data.ok) setClearedAmount(amt);
     } finally {
       setClearingLoading(false);
     }
   };
 
+  // One refund per click - call as many times as needed for partial refunds.
   const handleRefund = async () => {
+    const amt = refundAmount !== "" ? Number(refundAmount) : remaining;
+    if (!(amt > 0)) return;
     setRefundLoading(true);
-    setRefundResult(null);
     try {
-      const body = {
-        url,
-        headers,
-        step: "refund",
-        card_id: cardId,
-        account_id: accountId,
-        amount: refundAmount !== "" ? Number(refundAmount) : amount,
-        currency,
-        lifecycle_id: lifecycle?.lifecycle_id ?? "",
-        transaction_id: lifecycle?.transaction_id ?? "",
-        ...merchantToRequestFields(merchant),
-      };
-      const r = await fetch("/api/airwallex/single-step", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+      const data = await sendStep("refund", {
+        amount: amt,
+        lifecycle_id: clearLifecycle,
+        transaction_id: matchedIds[0],
+        transaction_ids: matchedIds,
       });
-      setRefundResult(await r.json());
+      setRefunds((prev) => [...prev, { amount: amt, result: data }]);
+      if (data.ok) setRefundAmount("");
     } finally {
       setRefundLoading(false);
     }
@@ -604,24 +703,25 @@ function LifecyclePanel({ url, headers }) {
     setReversalLoading(true);
     setReversalResult(null);
     try {
-      const data = await sendStep("reversal", lifecycle);
+      const data = await sendStep("reversal", {
+        amount: clearedAmount || authTotal,
+        lifecycle_id: clearLifecycle,
+        transaction_id: matchedIds[0],
+        transaction_ids: matchedIds,
+      });
       setReversalResult(data);
     } finally {
       setReversalLoading(false);
     }
   };
 
-  const hasAuth = !!lifecycle;
-  const hasResult = !!authResultData;
-  const succeeded = resultStep === "success";
-  const hasClearing = !!clearingResult?.ok;
-  const busy = authLoading || resultLoading || clearingLoading || refundLoading || reversalLoading;
-
   const PS = {
     background: "var(--bg-surface)",
     border: "1px solid var(--border-subtle)",
     padding: 16,
   };
+  const mono = { fontFamily: "JetBrains Mono, monospace" };
+  const hint = { fontSize: 11, color: "var(--text-muted)", ...mono, marginBottom: 10 };
   const stageLabel = (n, label, done) => (
     <div
       style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}
@@ -629,7 +729,7 @@ function LifecyclePanel({ url, headers }) {
       <span
         style={{
           fontSize: 10,
-          fontFamily: "JetBrains Mono, monospace",
+          ...mono,
           fontWeight: 700,
           color: "var(--text-muted)",
           background: "var(--bg-surface-2)",
@@ -642,7 +742,7 @@ function LifecyclePanel({ url, headers }) {
       <span
         style={{
           fontSize: 11,
-          fontFamily: "JetBrains Mono, monospace",
+          ...mono,
           fontWeight: 700,
           color: "var(--text-muted)",
           textTransform: "uppercase",
@@ -668,7 +768,7 @@ function LifecyclePanel({ url, headers }) {
                 ? "var(--danger)"
                 : "var(--info)",
             padding: "1px 6px",
-            fontFamily: "JetBrains Mono, monospace",
+            ...mono,
             fontWeight: 700,
           }}
         >
@@ -677,6 +777,8 @@ function LifecyclePanel({ url, headers }) {
       )}
     </div>
   );
+
+  const canAddAuth = hasAuth && !pending && !hasClearing && !reversalResult;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -698,7 +800,7 @@ function LifecyclePanel({ url, headers }) {
               onChange={(e) => setCardId(e.target.value)}
               placeholder="c0c40b8c-456d-4eb4-…"
               spellCheck={false}
-              disabled={busy}
+              disabled={busy || hasAuth}
             />
           </Field>
           <Field label="ACCOUNT ID">
@@ -708,25 +810,25 @@ function LifecyclePanel({ url, headers }) {
               onChange={(e) => setAccountId(e.target.value)}
               placeholder="acct_FeP32PtROAW5G…"
               spellCheck={false}
-              disabled={busy}
+              disabled={busy || hasAuth}
             />
           </Field>
-          <Field label="AMOUNT">
+          <Field label="FIRST AUTH AMOUNT" tip="Amount of the first authorization. Add more auths below - one clearing later settles the sum of all of them.">
             <input
               type="number"
               className="input"
               value={amount}
               onChange={(e) => setAmount(Number(e.target.value))}
-              min={1}
+              min={0.01}
               step={0.01}
-              disabled={busy}
+              disabled={busy || hasAuth}
             />
           </Field>
           <Field label="CURRENCY">
             <SegControl
               value={currency}
               onChange={setCurrency}
-              disabled={busy}
+              disabled={busy || hasAuth}
               options={[
                 { value: "USD", label: "USD" },
                 { value: "SGD", label: "SGD" },
@@ -736,20 +838,36 @@ function LifecyclePanel({ url, headers }) {
           </Field>
         </div>
 
-        <MerchantFields merchant={merchant} onChange={setMerchant} disabled={busy} />
+        <MerchantFields merchant={merchant} onChange={setMerchant} disabled={busy || hasAuth} />
 
         <div style={{ marginTop: 12 }} />
         <Field
           label="STAGE 2 MODE"
-          tip="AUTO: sends Stage 2 immediately after Stage 1, outcome inferred from Stage 1 response. MANUAL: you choose when and what to send."
+          tip="AUTO: sends Stage 2 immediately after each auth, outcome inferred from the Stage 1 response. MANUAL: you choose when and what to send for each auth."
         >
           <SegControl
             value={stage2Mode}
             onChange={setStage2Mode}
-            disabled={busy || hasAuth}
+            disabled={busy || pending}
             options={[
               { value: "auto", label: "AUTO" },
               { value: "manual", label: "MANUAL" },
+            ]}
+          />
+        </Field>
+
+        <div style={{ marginTop: 10 }} />
+        <Field
+          label="MULTI-AUTH LIFECYCLE"
+          tip="SHARED: extra auths reuse the first auth's lifecycle_id (incremental auth) - each still gets its own transaction_id. SEPARATE: every auth gets its own lifecycle_id; the clearing then links them only via matched_authorizations."
+        >
+          <SegControl
+            value={shareLifecycle ? "shared" : "separate"}
+            onChange={(v) => setShareLifecycle(v === "shared")}
+            disabled={busy || auths.length > 1}
+            options={[
+              { value: "shared", label: "SHARED ID" },
+              { value: "separate", label: "SEPARATE IDS" },
             ]}
           />
         </Field>
@@ -766,7 +884,7 @@ function LifecyclePanel({ url, headers }) {
             <div
               style={{
                 fontSize: 11,
-                fontFamily: "JetBrains Mono, monospace",
+                ...mono,
                 color: "var(--info)",
                 background: "var(--info-dim)",
                 border: "1px solid var(--info)",
@@ -784,258 +902,302 @@ function LifecyclePanel({ url, headers }) {
               <SegControl
                 value={autoOutcome}
                 onChange={setAutoOutcome}
-                disabled={busy || hasAuth}
+                disabled={busy || pending}
                 options={[
                   { value: "success", label: "SUCCESS" },
                   { value: "declined", label: "DECLINED" },
                 ]}
               />
             </Field>
-            <Field
-              label="DECLINE REASON"
-              tip="Used if outcome resolves to declined."
-            >
-              <select
-                value={declineReason}
-                onChange={(e) => setDeclineReason(e.target.value)}
-                className="input"
-                disabled={busy || hasAuth}
-                style={{
-                  fontSize: 11,
-                  fontFamily: "JetBrains Mono, monospace",
-                }}
-              >
-                {DECLINE_REASONS.map((r) => (
-                  <option key={r} value={r}>
-                    {r.replace(/_/g, " ")}
-                  </option>
-                ))}
-              </select>
-            </Field>
           </div>
         )}
+        <div style={{ marginTop: 10 }}>
+          <Field label="DECLINE REASON" tip="Used if an auth's outcome resolves to declined.">
+            <select
+              value={declineReason}
+              onChange={(e) => setDeclineReason(e.target.value)}
+              className="input"
+              disabled={busy || pending}
+              style={{ fontSize: 11, ...mono }}
+            >
+              {DECLINE_REASONS.map((r) => (
+                <option key={r} value={r}>
+                  {r.replace(/_/g, " ")}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
       </div>
 
-      {/* Stage 1 */}
+      {/* Stage 1 + 2 — one or more authorizations */}
       <div style={PS}>
         {stageLabel(
           "01",
-          "Authorization",
-          hasAuth ? (authResult?.ok ? "ok" : "fail") : null
+          auths.length > 1 ? `Authorizations (${auths.length})` : "Authorization",
+          hasAuth ? (auths.every((a) => a.authResult?.ok) ? "ok" : "fail") : null
         )}
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--text-muted)",
-            fontFamily: "JetBrains Mono, monospace",
-            marginBottom: 10,
-          }}
-        >
-          POST · transaction_type: AUTHORIZATION
-          {stage2Mode === "auto" && !hasAuth && (
-            <span style={{ marginLeft: 8, color: "var(--info)" }}>
-              → Stage 2 outcome inferred from response
-            </span>
-          )}
+        <div style={hint}>
+          POST · transaction_type: AUTHORIZATION, then{" "}
+          {stage2Mode === "auto"
+            ? "issuing.transaction.succeeded / failed auto-sent per auth"
+            : "send succeeded / failed for each auth"}
         </div>
-        {hasAuth && lifecycle && (
-          <div
-            style={{
-              background: "var(--bg-surface-2)",
-              border: "1px solid var(--border-subtle)",
-              padding: "6px 10px",
-              fontSize: 11,
-              fontFamily: "JetBrains Mono, monospace",
-              color: "var(--text-secondary)",
-              marginBottom: 8,
-              wordBreak: "break-all",
-            }}
-          >
-            <span style={{ color: "var(--text-muted)" }}>lifecycle_id: </span>
-            <span style={{ color: "var(--info)" }}>
-              {lifecycle.lifecycle_id}
-            </span>
+
+        {auths.map((a, i) => {
+          const okResult = a.resultStep === "success";
+          return (
+            <div
+              key={a.key}
+              style={{
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-surface-2)",
+                padding: 10,
+                marginBottom: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 11,
+                  ...mono,
+                  color: "var(--text-secondary)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <strong style={{ color: "var(--text-primary)" }}>AUTH #{i + 1}</strong>
+                <span>
+                  {fmt(a.amount)} {currency}
+                </span>
+                {a.resultData && (
+                  <span
+                    style={{
+                      marginLeft: "auto",
+                      color: a.resultData.ok && okResult ? "var(--ok)" : "var(--danger)",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {a.resultData.ok
+                      ? okResult
+                        ? "SUCCEEDED"
+                        : "DECLINED"
+                      : "ERROR"}
+                  </span>
+                )}
+              </div>
+              {a.transaction_id && (
+                <div
+                  style={{
+                    fontSize: 10.5,
+                    ...mono,
+                    color: "var(--text-muted)",
+                    wordBreak: "break-all",
+                    marginTop: 4,
+                    lineHeight: 1.6,
+                  }}
+                >
+                  lifecycle_id: <span style={{ color: "var(--info)" }}>{a.lifecycle_id}</span>
+                  <br />
+                  transaction_id: <span style={{ color: "var(--info)" }}>{a.transaction_id}</span>
+                </div>
+              )}
+              <StepResult result={a.authResult} label="AUTHORIZATION" />
+
+              {/* Stage 2 */}
+              {!a.failed && !a.resultData && (stage2Mode === "manual" || !(authLoading || resultLoading)) && (
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <button
+                    onClick={() => sendAuthResult(a, "success")}
+                    disabled={resultLoading}
+                    className="btn btn-primary"
+                    style={{ flex: 1, opacity: resultLoading ? 0.4 : 1 }}
+                  >
+                    {resultLoading ? "SENDING…" : "SEND SUCCESS"}
+                  </button>
+                  <button
+                    onClick={() => sendAuthResult(a, "declined")}
+                    disabled={resultLoading}
+                    className="btn btn-danger"
+                    style={{ flex: 1, opacity: resultLoading ? 0.4 : 1 }}
+                  >
+                    {resultLoading ? "SENDING…" : "SEND DECLINED"}
+                  </button>
+                </div>
+              )}
+              {!a.failed && !a.resultData && stage2Mode === "auto" && (authLoading || resultLoading) && (
+                <div style={{ fontSize: 11, ...mono, color: "var(--text-muted)", marginTop: 8 }}>
+                  SENDING {a.resultStep ? a.resultStep.toUpperCase() : "RESULT"}…
+                </div>
+              )}
+              {a.resultData && (
+                <StepResult
+                  result={a.resultData}
+                  label={okResult ? "issuing.transaction.succeeded" : "issuing.transaction.failed"}
+                />
+              )}
+            </div>
+          );
+        })}
+
+        {stage2Mode === "auto" && (!hasAuth || canAddAuth) && (
+          <div style={{ marginBottom: 10 }}>
+            <Field
+              label={hasAuth ? "RESULT FOR NEXT AUTH" : "RESULT FOR THIS AUTH"}
+              tip="AUTO infers succeeded/failed from the Stage 1 response. SUCCESS or DECLINED forces what is sent for this auth (declined uses the DECLINE REASON above) - e.g. 1st succeeds, 2nd declined, 3rd succeeds."
+            >
+              <SegControl
+                value={nextOutcome}
+                onChange={setNextOutcome}
+                disabled={busy}
+                options={[
+                  { value: "auto", label: "AUTO" },
+                  { value: "success", label: "SUCCESS" },
+                  { value: "declined", label: "DECLINED" },
+                ]}
+              />
+            </Field>
           </div>
         )}
-        <button
-          onClick={hasAuth ? reset : handleAuth}
-          disabled={!url || !cardId || busy}
-          className={`btn ${hasAuth ? "btn-ghost" : "btn-primary"}`}
-          style={{ width: "100%", opacity: !url || !cardId || busy ? 0.4 : 1 }}
-        >
-          {authLoading
-            ? stage2Mode === "auto"
-              ? `SENDING AUTH + ${autoOutcome.toUpperCase()}…`
-              : "SENDING…"
-            : hasAuth
-            ? "RESET / NEW TRANSACTION"
-            : "SEND AUTHORIZATION"}
-        </button>
-        <StepResult result={authResult} label="AUTHORIZATION" />
+
+        {!hasAuth && (
+          <button
+            onClick={() => sendAuth(amount)}
+            disabled={!url || !cardId || !(amount > 0) || busy}
+            className="btn btn-primary"
+            style={{
+              width: "100%",
+              opacity: !url || !cardId || !(amount > 0) || busy ? 0.4 : 1,
+            }}
+          >
+            {authLoading
+              ? stage2Mode === "auto"
+                ? "SENDING AUTH + RESULT…"
+                : "SENDING…"
+              : "SEND AUTHORIZATION"}
+          </button>
+        )}
+
+        {hasAuth && (
+          <>
+            {canAddAuth && (
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-end", marginBottom: 8 }}>
+                <Field
+                  label="ADD ANOTHER AUTH"
+                  tip="Send another authorization for the same purchase (e.g. 2nd / 3rd part). The clearing below settles the sum of all successful auths."
+                >
+                  <input
+                    type="number"
+                    className="input"
+                    value={extraAmount}
+                    onChange={(e) => setExtraAmount(e.target.value)}
+                    placeholder="amount"
+                    min={0.01}
+                    step={0.01}
+                    disabled={busy}
+                  />
+                </Field>
+                <button
+                  onClick={async () => {
+                    await sendAuth(Number(extraAmount));
+                    setExtraAmount("");
+                  }}
+                  disabled={busy || !(Number(extraAmount) > 0)}
+                  className="btn btn-primary"
+                  style={{
+                    whiteSpace: "nowrap",
+                    marginBottom: 1,
+                    opacity: busy || !(Number(extraAmount) > 0) ? 0.4 : 1,
+                  }}
+                >
+                  {authLoading ? "SENDING…" : "+ ADD AUTH"}
+                </button>
+              </div>
+            )}
+            {good.length > 0 && (
+              <div
+                style={{
+                  fontSize: 11,
+                  ...mono,
+                  color: "var(--text-secondary)",
+                  marginBottom: 8,
+                }}
+              >
+                Authorized total:{" "}
+                <strong style={{ color: "var(--ok)" }}>
+                  {good.map((a) => fmt(a.amount)).join(" + ")}
+                  {good.length > 1 ? ` = ${fmt(authTotal)}` : ""} {currency}
+                </strong>
+              </div>
+            )}
+            <button
+              onClick={reset}
+              disabled={busy}
+              className="btn btn-ghost"
+              style={{ width: "100%", opacity: busy ? 0.4 : 1 }}
+            >
+              RESET / NEW TRANSACTION
+            </button>
+          </>
+        )}
       </div>
 
-      {/* Stage 2 */}
+      {/* Stage 3 — Clearing (ONE clearing = sum of all auths) */}
       <div
         style={{
           ...PS,
-          opacity: hasAuth ? 1 : 0.4,
-          pointerEvents: hasAuth ? "auto" : "none",
+          opacity: good.length && !pending ? 1 : 0.4,
+          pointerEvents: good.length && !pending ? "auto" : "none",
         }}
       >
         {stageLabel(
           "02",
-          "Auth Result",
-          hasResult
-            ? authResultData?.ok
-              ? succeeded
-                ? "issuing.transaction.succeeded"
-                : "issuing.transaction.failed"
-              : "fail"
-            : null
-        )}
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--text-muted)",
-            fontFamily: "JetBrains Mono, monospace",
-            marginBottom: 10,
-          }}
-        >
-          issuing.transaction.succeeded / failed — creates or declines expense
-        </div>
-
-        {stage2Mode === "auto" && hasResult && (
-          <div
-            style={{
-              fontSize: 11,
-              fontFamily: "JetBrains Mono, monospace",
-              color: "var(--text-muted)",
-              marginBottom: 8,
-              padding: "6px 10px",
-              background: "var(--bg-surface-2)",
-              border: "1px solid var(--border-subtle)",
-            }}
-          >
-            Inferred from Stage 1 response → auto-sent as{" "}
-            <strong
-              style={{ color: succeeded ? "var(--ok)" : "var(--danger)" }}
-            >
-              {succeeded
-                ? "issuing.transaction.succeeded"
-                : "issuing.transaction.failed"}
-            </strong>
-          </div>
-        )}
-
-        {stage2Mode === "manual" && !hasResult && (
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              onClick={() => handleAuthResult("success")}
-              disabled={resultLoading}
-              className="btn btn-primary"
-              style={{ flex: 1, opacity: resultLoading ? 0.4 : 1 }}
-            >
-              {resultLoading && resultStep === "success"
-                ? "SENDING…"
-                : "SEND SUCCESS"}
-            </button>
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                flex: 1,
-              }}
-            >
-              <select
-                value={declineReason}
-                onChange={(e) => setDeclineReason(e.target.value)}
-                className="input"
-                style={{
-                  fontSize: 11,
-                  fontFamily: "JetBrains Mono, monospace",
-                }}
-              >
-                {DECLINE_REASONS.map((r) => (
-                  <option key={r} value={r}>
-                    {r.replace(/_/g, " ")}
-                  </option>
-                ))}
-              </select>
-              <button
-                onClick={() => handleAuthResult("declined")}
-                disabled={resultLoading}
-                className="btn btn-danger"
-                style={{ opacity: resultLoading ? 0.4 : 1 }}
-              >
-                {resultLoading && resultStep === "declined"
-                  ? "SENDING…"
-                  : "SEND DECLINED"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {resultLoading && (
-          <div
-            style={{
-              fontSize: 11,
-              color: "var(--text-muted)",
-              fontFamily: "JetBrains Mono, monospace",
-              marginTop: 8,
-            }}
-          >
-            SENDING {resultStep?.toUpperCase()}…
-          </div>
-        )}
-        <StepResult
-          result={authResultData}
-          label={
-            resultStep === "success"
-              ? "issuing.transaction.succeeded"
-              : "issuing.transaction.failed"
-          }
-        />
-      </div>
-
-      {/* Stage 3 — Clearing */}
-      <div
-        style={{
-          ...PS,
-          opacity: hasResult && succeeded ? 1 : 0.4,
-          pointerEvents: hasResult && succeeded ? "auto" : "none",
-        }}
-      >
-        {stageLabel(
-          "03",
           "Clearing",
           clearingResult ? (clearingResult.ok ? "ok" : "fail") : null
         )}
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--text-muted)",
-            fontFamily: "JetBrains Mono, monospace",
-            marginBottom: 10,
-          }}
-        >
+        <div style={hint}>
           issuing.transaction.succeeded · transaction_type: CLEARING — settles
           the expense
+          {good.length > 1 && ` (one clearing for all ${good.length} auths)`}
         </div>
-        {!clearingResult && (
-          <button
-            onClick={handleClearing}
-            disabled={clearingLoading}
-            className="btn btn-primary"
-            style={{ width: "100%", opacity: clearingLoading ? 0.4 : 1 }}
-          >
-            {clearingLoading ? "SENDING…" : "SEND CLEARING"}
-          </button>
+        {!hasClearing && (
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+            <Field
+              label="CLEARING AMOUNT"
+              tip="Defaults to the sum of all successful auths. Override to test a clearing that differs from the auth total (tip, FX, partial capture)."
+            >
+              <input
+                type="number"
+                className="input"
+                value={clearingAmount}
+                onChange={(e) => setClearingAmount(e.target.value)}
+                placeholder={`${fmt(authTotal)} (sum of auths)`}
+                min={0.01}
+                step={0.01}
+                disabled={clearingLoading}
+              />
+            </Field>
+            <button
+              onClick={handleClearing}
+              disabled={clearingLoading}
+              className="btn btn-primary"
+              style={{ whiteSpace: "nowrap", marginBottom: 1, opacity: clearingLoading ? 0.4 : 1 }}
+            >
+              {clearingLoading ? "SENDING…" : "SEND CLEARING"}
+            </button>
+          </div>
+        )}
+        {good.length > 1 && !hasClearing && (
+          <div style={{ fontSize: 10.5, ...mono, color: "var(--text-muted)", marginTop: 6, lineHeight: 1.6 }}>
+            matched_authorizations: {good.length} ids · billing_amount: -
+            {fmt(clearingAmount !== "" ? Number(clearingAmount) : authTotal)}
+          </div>
         )}
         <StepResult result={clearingResult} label="CLEARING" />
       </div>
 
-      {/* Stage 4 — Refund */}
+      {/* Stage 4 — Refunds (any number of partial refunds, any time after clearing) */}
       <div
         style={{
           ...PS,
@@ -1044,49 +1206,63 @@ function LifecyclePanel({ url, headers }) {
         }}
       >
         {stageLabel(
-          "04",
-          "Refund",
-          refundResult ? (refundResult.ok ? "ok" : "fail") : null
+          "03",
+          refunds.length > 1 ? `Refunds (${refunds.length})` : "Refund",
+          refunds.length ? (refunds.every((r) => r.result?.ok) ? "ok" : "fail") : null
         )}
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--text-muted)",
-            fontFamily: "JetBrains Mono, monospace",
-            marginBottom: 10,
-          }}
-        >
+        <div style={hint}>
           issuing.transaction.succeeded · transaction_type: REFUND — credits
-          back a settled expense (partial or full)
+          back a settled expense. Send as many partial refunds as you like, whenever.
         </div>
-        {!refundResult && (
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
-            <Field
-              label="REFUND AMOUNT"
-              tip="Leave blank to refund the full original amount."
-            >
-              <input
-                type="number"
-                className="input"
-                value={refundAmount}
-                onChange={(e) => setRefundAmount(e.target.value)}
-                placeholder={`${amount} (full)`}
-                min={0.01}
-                step={0.01}
-                disabled={refundLoading}
-              />
-            </Field>
-            <button
-              onClick={handleRefund}
-              disabled={refundLoading}
-              className="btn btn-primary"
-              style={{ opacity: refundLoading ? 0.4 : 1, whiteSpace: "nowrap", marginBottom: 1 }}
-            >
-              {refundLoading ? "SENDING…" : "SEND REFUND"}
-            </button>
+        {hasClearing && (
+          <div style={{ fontSize: 11, ...mono, color: "var(--text-secondary)", marginBottom: 8, lineHeight: 1.6 }}>
+            cleared {fmt(clearedAmount)} · refunded {fmt(refundedTotal)} ·{" "}
+            <span style={{ color: remaining > 0 ? "var(--ok)" : "var(--warn)" }}>
+              remaining {fmt(remaining)} {currency}
+            </span>
           </div>
         )}
-        <StepResult result={refundResult} label="REFUND" />
+        <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+          <Field
+            label="REFUND AMOUNT"
+            tip="Leave blank to refund whatever is still remaining. Amounts above the remaining balance are still sent so you can test over-refund handling."
+          >
+            <input
+              type="number"
+              className="input"
+              value={refundAmount}
+              onChange={(e) => setRefundAmount(e.target.value)}
+              placeholder={`${fmt(remaining)} (remaining)`}
+              min={0.01}
+              step={0.01}
+              disabled={refundLoading}
+            />
+          </Field>
+          <button
+            onClick={handleRefund}
+            disabled={refundLoading || (refundAmount === "" && !(remaining > 0))}
+            className="btn btn-primary"
+            style={{
+              opacity: refundLoading || (refundAmount === "" && !(remaining > 0)) ? 0.4 : 1,
+              whiteSpace: "nowrap",
+              marginBottom: 1,
+            }}
+          >
+            {refundLoading ? "SENDING…" : "SEND REFUND"}
+          </button>
+        </div>
+        {refundAmount !== "" && Number(refundAmount) > remaining + 0.005 && (
+          <div style={{ fontSize: 11, color: "var(--warn)", marginTop: 6 }}>
+            ⚠ More than the remaining {fmt(remaining)} - will be sent anyway.
+          </div>
+        )}
+        {refunds.map((r, i) => (
+          <StepResult
+            key={i}
+            result={r.result}
+            label={`REFUND #${i + 1} · ${fmt(r.amount)} ${currency}`}
+          />
+        ))}
       </div>
 
       {/* Stage 5 — Reversal */}
@@ -1098,18 +1274,11 @@ function LifecyclePanel({ url, headers }) {
         }}
       >
         {stageLabel(
-          "05",
+          "04",
           "Reversal",
           reversalResult ? (reversalResult.ok ? "ok" : "fail") : null
         )}
-        <div
-          style={{
-            fontSize: 11,
-            color: "var(--text-muted)",
-            fontFamily: "JetBrains Mono, monospace",
-            marginBottom: 10,
-          }}
-        >
+        <div style={hint}>
           issuing.transaction.succeeded · transaction_type: REVERSAL — voids
           the transaction, schedules GenerateReversalExpenseJob
         </div>
@@ -1144,6 +1313,8 @@ function NotifWebhookPanel({ url, headers }) {
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState(null);
 
+  const txnIds = transactionId.split(/[,\s]+/).filter(Boolean);
+
   const handleSend = async () => {
     if (!url || !cardId) return;
     setSending(true);
@@ -1161,8 +1332,10 @@ function NotifWebhookPanel({ url, headers }) {
           account_id: accountId,
           amount,
           currency: "USD",
-          lifecycle_id: lifecycleId,
-          transaction_id: transactionId,
+          lifecycle_id: lifecycleId.trim(),
+          // several comma-separated ids = a multi-part auth; the first is the primary
+          transaction_id: txnIds[0] ?? "",
+          transaction_ids: txnIds,
           auth_code: authCode,
           decline_reason: declineReason,
           ...merchantToRequestFields(merchant),
@@ -1236,12 +1409,12 @@ function NotifWebhookPanel({ url, headers }) {
               spellCheck={false}
             />
           </Field>
-          <Field label="TRANSACTION ID" tip="From Stage 1 Authorization">
+          <Field label="TRANSACTION ID(S)" tip="From Stage 1 Authorization. For a purchase authorized in parts, paste ALL auth transaction_ids comma-separated: a CLEARING (amount = sum of the auths) or REFUND then lists every one in matched_authorizations.">
             <input
               className="input"
               value={transactionId}
               onChange={(e) => setTransactionId(e.target.value)}
-              placeholder="b5e748f6-…"
+              placeholder="b5e748f6-…, 3c91a0d2-… (comma-separated for multi-auth)"
               spellCheck={false}
             />
           </Field>
@@ -2101,6 +2274,9 @@ export default function AirwallexPage() {
                           Airwallex asks Volopay <em style={{ color: "var(--info)" }}>synchronously</em>: "Should I approve this transaction?"
                           Volopay checks card status, budgets, MCC rules, and PPI limits in real time, then responds within the timeout window.
                         </div>
+                        <div style={{ fontSize: 11, fontFamily: "JetBrains Mono, monospace", color: "var(--text-secondary)", lineHeight: 1.7 }}>
+                          A purchase can be authorized in <strong>several parts</strong> (e.g. 2–3 incremental auths). Use <em>+ ADD AUTH</em> in the panel on the left — each part gets its own transaction_id.
+                        </div>
                         <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
                           <div style={{ fontSize: 11, fontFamily: "JetBrains Mono, monospace", color: "var(--text-muted)" }}>
                             <span style={{ color: "var(--text-secondary)" }}>Method</span> — POST · <span style={{ color: "var(--info)" }}>transaction_type: AUTHORIZATION</span>
@@ -2169,7 +2345,7 @@ export default function AirwallexPage() {
                           <span style={{ color: "var(--text-secondary)" }}>event</span> — issuing.transaction.succeeded · <span style={{ color: "var(--ok)" }}>transaction_type: CLEARING</span>
                         </div>
                         <div style={{ fontSize: 11, fontFamily: "JetBrains Mono, monospace", color: "var(--text-muted)" }}>
-                          <span style={{ color: "var(--text-secondary)" }}>matched_authorizations</span> — links back to the Stage 1 transaction_id
+                          <span style={{ color: "var(--text-secondary)" }}>matched_authorizations</span> — links back to the Stage 1 transaction_id(s); with a multi-part auth it lists <strong>all</strong> of them and billing_amount is their <strong>sum</strong> (one clearing)
                         </div>
                         <div style={{ fontSize: 11, fontFamily: "JetBrains Mono, monospace", color: "var(--text-muted)" }}>
                           <span style={{ color: "var(--text-secondary)" }}>billing_amount</span> — final settled amount; may differ from auth amount
@@ -2191,7 +2367,7 @@ export default function AirwallexPage() {
                         { label: "SUCCESS", color: "var(--ok)", bg: "var(--ok-dim)", desc: "issuing.transaction.succeeded · type: AUTHORIZATION — creates a new unsettled expense linked to lifecycle_id." },
                         { label: "DECLINED", color: "var(--danger)", bg: "var(--danger-dim)", desc: "issuing.transaction.failed · type: AUTHORIZATION — marks the pending expense as declined; SpendAuth released." },
                         { label: "CLEARING", color: "var(--info)", bg: "var(--info-dim)", desc: "issuing.transaction.succeeded · type: CLEARING — creates a SettlementRecord; expense moves to settled." },
-                        { label: "REFUND", color: "var(--accent)", bg: "rgba(99,102,241,0.08)", desc: "issuing.transaction.succeeded · type: REFUND — same path as CLEARING. billing_amount is positive (credit back). Triggers purchase_reversal expense." },
+                        { label: "REFUND", color: "var(--accent)", bg: "rgba(99,102,241,0.08)", desc: "issuing.transaction.succeeded · type: REFUND — same path as CLEARING. billing_amount is positive (credit back). Triggers purchase_reversal expense. Send it repeatedly for partial refunds, any time after clearing." },
                         { label: "REVERSAL", color: "var(--text-muted)", bg: "var(--bg-surface-2)", desc: "issuing.transaction.succeeded · type: REVERSAL — voids an unsettled authorization. Schedules GenerateReversalExpenseJob. billing_amount is positive." },
                       ].map(({ label, color, bg, desc }) => (
                         <div key={label} style={{ background: bg, border: `1px solid ${color}`, padding: "8px 10px", display: "flex", gap: 10, alignItems: "flex-start" }}>

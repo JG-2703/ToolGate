@@ -4,13 +4,18 @@ import ExpenseSimulatorPage from "./pages/ExpenseSimulatorPage";
 import UsersPanel from "./pages/UsersPanel";
 import PineLabsPage from "./pages/PineLabsPage";
 import AirwallexPage from "./pages/AirwallexPage";
+import PineLabsFlowPage from "./pages/PineLabsFlowPage";
+import AirwallexFlowPage from "./pages/AirwallexFlowPage";
 
 // Admin tabs. "simulator" replaces the old PineLabs landing; the load-test
-// dashboard lives behind "advanced". Client sees only the simulator.
+// dashboard lives behind "advanced". The two FLOW tabs are read-only docs that
+// include internal Volopay behaviour, so they are admin-only. Client sees only the simulator.
 const ADMIN_TABS = [
   { id: "simulator", label: "SIMULATOR" },
   { id: "advanced", label: "LOAD TEST" },
   { id: "airwallex", label: "AIRWALLEX" },
+  { id: "flow-pinelabs", label: "PINELABS FLOW" },
+  { id: "flow-airwallex", label: "AIRWALLEX FLOW" },
   { id: "users", label: "USERS" },
 ];
 
@@ -110,6 +115,8 @@ export default function Shell() {
       {activePage === "simulator" && <ExpenseSimulatorPage showEndpointFields={isAdmin} />}
       {isAdmin && activePage === "advanced" && <PineLabsPage />}
       {isAdmin && activePage === "airwallex" && <AirwallexPage />}
+      {isAdmin && activePage === "flow-pinelabs" && <PineLabsFlowPage />}
+      {isAdmin && activePage === "flow-airwallex" && <AirwallexFlowPage />}
       {isAdmin && activePage === "users" && <UsersPanel />}
     </div>
   );
